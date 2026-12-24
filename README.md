@@ -74,7 +74,8 @@ checks by hand.
 
 The digest a token covers is read from the token's own bytes, so the result does
 not depend on how a particular `openssl` prints it. It works with OpenSSL and
-with the LibreSSL that macOS ships as `openssl`. The `verify` workflow runs the
+with the LibreSSL that macOS ships as `openssl`, including the check that each
+authority's certificate leads to a root your system trusts. The `verify` workflow runs the
 script and its tests on Linux and on macOS whenever an anchor or the script
 changes. To run the tests yourself:
 

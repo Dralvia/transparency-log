@@ -36,11 +36,32 @@ openssl ts -verify -digest "<the digest from step 1>" -in token.tsr \
 
 `Verification: OK` means that authority signed that exact digest.
 
+**On macOS** this command ends in `certificate verify error` even for a good token.
+macOS ships LibreSSL as `openssl`, and its `ts -verify` does not use the intermediate
+certificates inside the token. Check the signature and the chain like this instead:
+
+```bash
+openssl ts -reply -in token.tsr -token_out -out token.p7s
+openssl cms -verify -inform DER -in token.p7s -purpose timestampsign \
+  -CAfile /etc/ssl/cert.pem -out /dev/null
+```
+
+`Verification successful` means the token was signed by a timestamping certificate
+that leads to a root your Mac trusts. This command does not compare the digest, so
+also check that the message data here is the digest from step 1. LibreSSL can shorten
+a digest that ends in zeros:
+
+```bash
+openssl ts -reply -in token.tsr -text | grep -A3 "Message data"
+```
+
+`verify_anchors.py` does all of this for you on both systems.
+
 Two failures mean different things, and the difference matters:
 
 - **`message imprint mismatch`** means the token does not cover this document.
   This is the one that indicates something was changed.
-- **`certificate verify error`** usually means the authority's signing
+- **`certificate verify error`** on Linux usually means the authority's signing
   certificate has expired since the token was issued. The token may still be
   perfectly good. To inspect it without checking the chain:
 

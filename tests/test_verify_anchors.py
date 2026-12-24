@@ -105,6 +105,70 @@ class ImprintFromTheTokenItself(unittest.TestCase):
         self.assertIn("SHA-256", note)
 
 
+def tokens_of(path: Path):
+    record = json.loads(path.read_text(encoding="utf-8"))
+    return record["digest"], [(s["authority"], base64.b64decode(s["token_b64"])) for s in record["timestamps"]]
+
+
+@unittest.skipIf(shutil.which("openssl") is None, "openssl not installed")
+@unittest.skipUnless(Path(verify_anchors.DEFAULT_CA).exists(), "no system trust store")
+class ChainToATrustedRoot(unittest.TestCase):
+    """On macOS every token used to end in a warning, because LibreSSL's `ts -verify`
+    cannot finish on valid tokens. These run against whichever openssl is installed."""
+
+    def test_both_authorities_reach_a_trusted_root(self):
+        for path in (ANCHORS[0], TRAILING_ZERO, ANCHORS[-1]):
+            digest, tokens = tokens_of(path)
+            for authority, token in tokens:
+                with self.subTest(anchor=path.name, authority=authority):
+                    result = verify_anchors.check_token(token, digest, verify_anchors.DEFAULT_CA)
+                    self.assertEqual(result[:2], (True, True), result[3])
+
+    def test_the_cms_check_agrees_on_every_openssl(self):
+        for authority, token in tokens_of(ANCHORS[-1])[1]:
+            with self.subTest(authority=authority):
+                self.assertEqual(verify_anchors._verify_as_cms(token, verify_anchors.DEFAULT_CA), (True, None))
+
+    def test_a_root_you_do_not_trust_is_not_accepted(self):
+        with tempfile.TemporaryDirectory() as tmp:
+            other = Path(tmp) / "other.pem"
+            subprocess.run(
+                ["openssl", "req", "-x509", "-newkey", "rsa:2048", "-nodes", "-keyout", str(Path(tmp) / "key.pem"),
+                 "-out", str(other), "-days", "2", "-subj", "/CN=other"],
+                capture_output=True, check=True,
+            )
+            digest, tokens = tokens_of(ANCHORS[-1])
+            for authority, token in tokens:
+                with self.subTest(authority=authority):
+                    imprint_ok, chain_ok, _when, note = verify_anchors.check_token(token, digest, str(other))
+                    self.assertTrue(imprint_ok)
+                    self.assertFalse(chain_ok)
+                    self.assertIn("chain not verified", note)
+
+    def test_a_damaged_signature_is_not_accepted(self):
+        digest, tokens = tokens_of(ANCHORS[-1])
+        for authority, token in tokens:
+            with self.subTest(authority=authority):
+                damaged = token[:-5] + bytes([token[-5] ^ 1]) + token[-4:]
+                self.assertFalse(verify_anchors.check_token(damaged, digest, verify_anchors.DEFAULT_CA)[1])
+
+
+class SignerNamedByTheToken(unittest.TestCase):
+    def test_every_published_token_names_its_signer(self):
+        for path in ANCHORS:
+            for authority, token in tokens_of(path)[1]:
+                with self.subTest(anchor=path.name, authority=authority):
+                    self.assertTrue(verify_anchors.names_its_signer(token))
+
+    def test_naming_another_certificate_is_not_accepted(self):
+        for authority, token in tokens_of(ANCHORS[-1])[1]:
+            with self.subTest(authority=authority):
+                oid = verify_anchors.OID_SIGNING_CERTIFICATE
+                at = token.index(bytes.fromhex("0414"), token.rindex(oid)) + 2
+                other = token[:at] + bytes([token[at] ^ 1]) + token[at + 1:]
+                self.assertFalse(verify_anchors.names_its_signer(other))
+
+
 @unittest.skipIf(shutil.which("openssl") is None, "openssl not installed")
 class WholeRun(unittest.TestCase):
     def setUp(self):

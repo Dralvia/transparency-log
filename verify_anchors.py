@@ -15,6 +15,7 @@ import argparse
 import base64
 import hashlib
 import json
+import os
 import re
 import shutil
 import subprocess
@@ -35,6 +36,8 @@ DEFAULT_CA = next((path for path in CA_BUNDLES if Path(path).exists()), CA_BUNDL
 # Object identifiers this script needs, as their DER content bytes.
 OID_SIGNED_DATA = bytes.fromhex("2a864886f70d010702")  # 1.2.840.113549.1.7.2
 OID_TST_INFO = bytes.fromhex("2a864886f70d0109100104")  # 1.2.840.113549.1.9.16.1.4
+OID_SIGNING_CERTIFICATE = bytes.fromhex("2a864886f70d010910020c")  # RFC 2634, SHA-1
+OID_SIGNING_CERTIFICATE_V2 = bytes.fromhex("2a864886f70d010910022f")  # RFC 5035, SHA-256 by default
 HASH_NAMES = {
     bytes.fromhex("608648016503040201"): "sha256",
     bytes.fromhex("608648016503040202"): "sha384",
@@ -42,7 +45,7 @@ HASH_NAMES = {
     bytes.fromhex("2b0e03021a"): "sha1",
 }
 SEQUENCE, SET, INTEGER, OCTET_STRING, OID, GENERALIZED_TIME = 0x30, 0x31, 0x02, 0x04, 0x06, 0x18
-EXPLICIT_0 = 0xA0
+EXPLICIT_0 = 0xA0  # also the implicit [0] that holds certificates and signed attributes
 
 
 def digest_of(document) -> str:
@@ -73,6 +76,15 @@ def _elements(data: bytes) -> list:
         elements.append((tag, data[pos:pos + length]))
         pos += length
     return elements
+
+
+def _der(tag: int, content: bytes) -> bytes:
+    """The inverse of _elements, for one element."""
+    size = len(content)
+    if size < 0x80:
+        return bytes([tag, size]) + content
+    length = size.to_bytes((size.bit_length() + 7) // 8, "big")
+    return bytes([tag, 0x80 | len(length)]) + length + content
 
 
 def _expect(elements: list, index: int, tag: int, what: str) -> bytes:
@@ -143,6 +155,102 @@ def read_token(token: bytes) -> Token:
     )
 
 
+def signed_message(token: bytes) -> bytes:
+    """The CMS message inside a TimeStampResp, on its own."""
+    response = _elements(_single(token, SEQUENCE, "TimeStampResp"))
+    return _der(SEQUENCE, _expect(response, 1, SEQUENCE, "timeStampToken"))
+
+
+def names_its_signer(token: bytes) -> bool:
+    """True when the signed attributes name the certificate that made the signature.
+
+    RFC 3161 requires this. `openssl ts -verify` checks it and `openssl cms -verify`
+    does not, so it is checked here whenever the second one is used.
+    """
+    response = _elements(_single(token, SEQUENCE, "TimeStampResp"))
+    content_info = _elements(_expect(response, 1, SEQUENCE, "timeStampToken"))
+    signed_data = _elements(_single(_expect(content_info, 1, EXPLICIT_0, "content"), SEQUENCE, "SignedData"))
+    certificates = _elements(_expect(signed_data, 3, EXPLICIT_0, "certificates"))
+    signer = _elements(_single(_expect(signed_data, len(signed_data) - 1, SET, "signerInfos"), SEQUENCE, "SignerInfo"))
+    issuer_and_serial = _expect(signer, 1, SEQUENCE, "issuerAndSerialNumber")
+    attributes = _elements(_expect(signer, 3, EXPLICIT_0, "signedAttrs"))
+
+    matching = []
+    for tag, content in certificates:
+        if tag != SEQUENCE:
+            continue
+        fields = _elements(_expect(_elements(content), 0, SEQUENCE, "tbsCertificate"))
+        if fields and fields[0][0] == EXPLICIT_0:  # the version, when present
+            fields = fields[1:]
+        serial = _expect(fields, 0, INTEGER, "serialNumber")
+        issuer = _expect(fields, 2, SEQUENCE, "issuer")
+        if _der(SEQUENCE, issuer) + _der(INTEGER, serial) == issuer_and_serial:
+            matching.append(_der(tag, content))
+    if len(matching) != 1:
+        return False
+
+    named = 0
+    for tag, content in attributes:
+        attribute = _elements(content)
+        oid = _expect(attribute, 0, OID, "attribute type")
+        if oid not in (OID_SIGNING_CERTIFICATE, OID_SIGNING_CERTIFICATE_V2):
+            continue
+        value = _elements(_single(_expect(attribute, 1, SET, "attribute values"), SEQUENCE, "SigningCertificate"))
+        # The first entry is the signer. Later ones are its issuers.
+        first = _elements(_expect(_elements(_expect(value, 0, SEQUENCE, "certs")), 0, SEQUENCE, "ESSCertID"))
+        algorithm = "sha1" if oid == OID_SIGNING_CERTIFICATE else "sha256"
+        if first and first[0][0] == SEQUENCE:  # V2 naming a hash other than its default
+            algorithm = HASH_NAMES.get(_expect(_elements(first[0][1]), 0, OID, "hashAlgorithm"), "")
+            first = first[1:]
+        if not algorithm:
+            return False
+        if _expect(first, 0, OCTET_STRING, "certHash") != hashlib.new(algorithm, matching[0]).digest():
+            return False
+        named += 1
+    return named > 0
+
+
+def _verify_as_cms(token: bytes, ca_file: str):
+    """Checks the signature and the chain through `openssl cms`. Returns (ok, reason).
+
+    macOS ships LibreSSL, whose `ts -verify` cannot finish on valid tokens: it
+    ignores the intermediate certificates inside the token, and it rejects a token
+    that names its issuers without also naming the root. Its `cms -verify` has
+    neither problem, and still needs a trusted root and a timestamping certificate.
+    """
+    try:
+        if not names_its_signer(token):
+            return False, "the token does not name the certificate that signed it"
+        message = signed_message(token)
+    except ValueError as exc:
+        return False, f"signer unreadable ({exc})"
+    with tempfile.TemporaryDirectory() as folder:
+        message_file, no_other_roots = Path(folder) / "token.p7s", Path(folder) / "empty"
+        message_file.write_bytes(message)
+        no_other_roots.mkdir()
+        # `cms` also trusts the system's own roots unless told where else to look,
+        # so point every other lookup at an empty folder: only ca_file counts.
+        result = subprocess.run(
+            ["openssl", "cms", "-verify", "-inform", "DER", "-in", str(message_file),
+             "-CAfile", ca_file, "-CApath", str(no_other_roots),
+             "-purpose", "timestampsign", "-out", "/dev/null"],
+            capture_output=True, check=False,
+            env={**os.environ, "SSL_CERT_FILE": ca_file, "SSL_CERT_DIR": str(no_other_roots)},
+        )
+    if result.returncode == 0:
+        return True, None
+    return False, _reason(result.stderr.decode("utf-8", "replace"))
+
+
+def _reason(output: str) -> str:
+    """The part of openssl's error a person can use, without its internal codes."""
+    found = re.search(r"[Vv]erify error:\s*(.+)", output)
+    if found:
+        return found.group(1).strip()[:120]
+    lines = output.strip().splitlines()
+    return lines[-1][:120] if lines else "unknown"
+
+
 def check_token(token: bytes, digest: str, ca_file: str):
     """Returns (imprint_ok, chain_ok, signed_at, note).
 
@@ -180,8 +288,11 @@ def check_token(token: bytes, digest: str, ca_file: str):
         output = verified.stdout + verified.stderr
         if "Verification: OK" in output:
             return True, True, signed_at, None
-        last = output.strip().splitlines()[-1] if output.strip() else "unknown"
-        return True, False, signed_at, f"chain not verified: {last[:120]}"
+
+    chain_ok, reason = _verify_as_cms(token, ca_file)
+    if chain_ok:
+        return True, True, signed_at, None
+    return True, False, signed_at, f"chain not verified: {reason}"
 
 
 def main() -> int:
