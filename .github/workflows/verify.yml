@@ -6,7 +6,7 @@ name: verify
 
 on:
   push:
-    branches: [main]
+    branches: [main, "fix/**"]
     paths:
       - "anchors/**"
       - "verify_anchors.py"
