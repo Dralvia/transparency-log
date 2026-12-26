@@ -1,0 +1,28 @@
+{
+  "checkpoint": {
+    "entry_count": 1117,
+    "issued_at": "2026-12-26T12:35:05.297339Z",
+    "last_index": 1116,
+    "last_timestamp": "2026-12-26T12:05:28.239428Z",
+    "log_hash": "764af9d8040a96fe743c45a2470d3ee4ca98fbcd902fa433b757f353ee2b3bfa",
+    "log_path": "/var/lib/dralvia/datasets/evidencepacks/transparency.log",
+    "merkle_root": "7c9624b48c9451d051829f993def8677693fb4deab75ef01d304f51285385352",
+    "previous_witness_hash": "89359a63f5979c170f93a565d28fa4ca39fa5aa6fb810a131f3da0bbf1243370",
+    "signature": {
+      "algorithm": "Ed25519",
+      "key_id": "primary-ed25519-2026-08-18",
+      "signed_at": "2026-12-26T12:35:05.298750Z",
+      "value": "sgRXMJzJV5sDkxkw9xzmB5eHXN1Zrw/iP+CCd+3dwz5gOvOMfkauej/2Uh/paP/r4/XSMq3y+XlPxHJj2OYEDA=="
+    },
+    "version": 1,
+    "witness_hash": "bcfa7fd85409b8fd7191818a78cd762e5b4cca40bb0598da3db991c239c8ff51"
+  },
+  "kind": "dralvia.transparency.witness-observation",
+  "observed_at": "2026-12-26T12:58:05.984042Z",
+  "observed_by": "github-actions:Dralvia/transparency-log",
+  "previous_observation": "00001115_c00ebf44a1fb9bee.json",
+  "signature_key_id": "primary-ed25519-2026-08-18",
+  "signature_verified": true,
+  "source_url": "https://dralvia.tech/api/public/transparency-log/checkpoint",
+  "version": 1
+}
